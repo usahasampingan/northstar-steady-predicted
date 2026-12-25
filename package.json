@@ -1,0 +1,1 @@
+{"description":"Northstar Steady: conservative diversified basket bot for the predicted-stocks-week-01 paper-trading race.","engines":{"node":">=22"},"license":"MIT","name":"northstar-steady","private":true,"scripts":{"bind":"node bind.mjs","bot":"node bot.mjs"},"type":"module","version":"1.0.0"}
