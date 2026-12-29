@@ -20,6 +20,7 @@
 //   CT_API_URL         alias for PREDICTED_API_URL
 //   SESSION_MODE       "open" (default) | "trim" | "close"
 //   ONCE=1             run a single pass and exit (otherwise loop in-hours)
+//   DRY_RUN=1          plan orders and print them, but place nothing
 //   FORCE=1            bypass the market-hours guard (use with care)
 //   POLL_SECONDS       loop interval when ONCE is not set (default 900)
 
@@ -134,6 +135,59 @@ async function fetchStooqPrices(symbols) {
   return parseStooqCsv(await response.text());
 }
 
+// Stooq started answering this host with HTTP 404 / a JavaScript browser
+// check (28 Dec 2026), which left the first live run with no reference
+// prices at all. Yahoo's public chart endpoint is the fallback: one
+// request per symbol, regularMarketPrice from the chart metadata.
+export function parseYahooChart(data) {
+  const meta = data?.chart?.result?.[0]?.meta;
+  const price = firstNumber(meta, ["regularMarketPrice", "previousClose"]);
+  return price !== null && price > 0 ? price : null;
+}
+
+async function fetchYahooPrice(symbol) {
+  let lastError = null;
+  for (const host of ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]) {
+    try {
+      const url =
+        `https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}` +
+        `?interval=1m&range=1d`;
+      const response = await fetch(url, {
+        headers: { accept: "application/json", "user-agent": "Mozilla/5.0" },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) throw new Error(`Yahoo HTTP ${response.status}`);
+      const price = parseYahooChart(await response.json());
+      if (price !== null) return price;
+      throw new Error("Yahoo chart carried no usable price");
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError ?? new Error("Yahoo price fetch failed");
+}
+
+// Reference prices for sizing only (orders are market orders; the venue
+// fills at its own quote). Stooq first, Yahoo fills whatever is missing,
+// so one dead feed can no longer zero out a whole session.
+export async function fetchReferencePrices(symbols) {
+  const prices = new Map();
+  try {
+    for (const [symbol, price] of await fetchStooqPrices(symbols)) {
+      prices.set(symbol, price);
+    }
+  } catch (error) {
+    console.error(`Stooq reference feed failed (${error.message}); trying Yahoo.`);
+  }
+  const missing = symbols.filter((s) => !prices.has(s));
+  const fetched = await Promise.allSettled(missing.map((s) => fetchYahooPrice(s)));
+  fetched.forEach((result, i) => {
+    if (result.status === "fulfilled") prices.set(missing[i], result.value);
+    else console.error(`Yahoo reference price failed for ${missing[i]}: ${result.reason.message}`);
+  });
+  return prices;
+}
+
 // ---------------------------------------------------------------------------
 // predicted.gg API client
 // ---------------------------------------------------------------------------
@@ -158,6 +212,7 @@ function loadConfig(env = process.env) {
     mode,
     apiUrl,
     once: env.ONCE === "1",
+    dryRun: env.DRY_RUN === "1",
     force: env.FORCE === "1",
     pollSeconds: Math.max(60, toNumber(env.POLL_SECONDS) ?? 900),
   };
@@ -205,13 +260,16 @@ async function getPositions(config) {
   if (!response.ok) {
     throw new Error(`GET /v1/positions failed: HTTP ${response.status}`);
   }
+  // The venue returns { as_of, items: [...] }; older shapes kept as fallback.
   const rows = Array.isArray(data)
     ? data
-    : Array.isArray(data?.positions)
-      ? data.positions
-      : Array.isArray(data?.data)
-        ? data.data
-        : [];
+    : Array.isArray(data?.items)
+      ? data.items
+      : Array.isArray(data?.positions)
+        ? data.positions
+        : Array.isArray(data?.data)
+          ? data.data
+          : [];
   const positions = new Map();
   for (const row of rows) {
     const symbol = String(row?.symbol ?? "").trim().toUpperCase();
@@ -397,13 +455,10 @@ async function runOnce(config) {
     summary.equity = await getEquity(config);
     const positions = await getPositions(config);
 
-    let prices = new Map();
-    try {
-      prices = await fetchStooqPrices(Object.keys(TARGET_WEIGHTS));
-    } catch (error) {
-      // Feed down: fall back to position mark prices inside planOrders.
-      console.error(`Stooq reference feed failed (${error.message}); using mark prices where available.`);
-    }
+    // Stooq, then Yahoo for whatever is missing; position mark prices
+    // remain the last fallback inside planOrders.
+    const prices = await fetchReferencePrices(Object.keys(TARGET_WEIGHTS));
+    summary.reference_prices = Object.fromEntries(prices);
 
     const { plans, skipped } = planOrders({
       mode: config.mode,
@@ -417,8 +472,11 @@ async function runOnce(config) {
     // exit order, including non-basket leftovers, so it is not capped.
     const capped =
       config.mode === "close" ? plans : plans.slice(0, MAX_ORDERS_PER_RUN);
+    summary.dry_run = config.dryRun;
     for (const plan of capped) {
-      const record = await placeOrder(config, plan);
+      const record = config.dryRun
+        ? { ...plan, qty: formatQty(plan.qty), status: "dry_run" }
+        : await placeOrder(config, plan);
       summary.orders.push(record);
       if (record.id) {
         summary.placed_order_ids.push(record.id);
